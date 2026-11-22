@@ -24,6 +24,10 @@ export class TaskAbortController extends AbortController {
   declare parent: CancelableAbility
   /** 共享该 aborter 的嵌套任务引用计数，用于决定何时清理 timeout 定时器 */
   declare _taskCount?: number
+  /** 引用计数：任务（含其返回的流）仍未结束的数量，外部信号要等到此时才解除链接 */
+  declare _liveTasks?: number
+  /** 外部 signal 的解除链接函数；无 ctx 时也挂在 aborter 上，否则任务结束无人清理 */
+  declare _linkCleanup?: () => void
 
   constructor(parent: CancelableAbility) {
     super()
@@ -252,6 +256,10 @@ export class CancelableAbility {
     ];
     if (extSignals.length) {
       const cleanup = linkAnyAbort(result, extSignals);
+      if (cleanup) {
+        const oldAborterCleanup = (result as any)._linkCleanup;
+        (result as any)._linkCleanup = oldAborterCleanup ? () => { cleanup?.(); oldAborterCleanup(); } : cleanup;
+      }
       if (ctx) {
         const oldCleanup = (ctx as any)._linkCleanup;
         (ctx as any)._linkCleanup = oldCleanup ? () => { cleanup?.(); oldCleanup(); } : cleanup;
@@ -374,10 +382,35 @@ export class CancelableAbility {
    */
   _runCancelableTask<Output = any>(runTask: (params: Record<string, any>, aborter: TaskAbortController) => Promise<Output>, params: Record<string, any>, aborter: TaskAbortController, taskId?: AsyncTaskId): Promise<Output> {
     aborter._taskCount = (aborter._taskCount || 0) + 1
+    aborter._liveTasks = (aborter._liveTasks || 0) + 1
+
+    // 外部信号要在这个任务（返回流时是它的流）结束时才解除链接：任务 promise 在流只是
+    // 被返回时就 settle 了，链接若在那时解除，消费者再 abort 就传不到任务里
+    let streamed = false
+    let over = false
+    const taskIsOver = () => {
+      if (over) {return}
+      over = true
+      if ((--aborter._liveTasks!) <= 0) {
+        aborter._liveTasks = 0
+        const ctx = (this as any).ctx
+        const ctxCleanup = ctx?._linkCleanup
+        if (ctxCleanup) {
+          ctx._linkCleanup = undefined
+          try {ctxCleanup()} catch {}
+        }
+        const aborterCleanup = aborter._linkCleanup
+        if (aborterCleanup) {
+          aborter._linkCleanup = undefined
+          try {aborterCleanup()} catch {}
+        }
+      }
+    }
 
     return Promise.resolve().then(() => runTask(params, aborter))
     .then((result: any) => {
       if (result && result instanceof ReadableStream) {
+        streamed = true
         let streamController: any
         const onStart = (controller: TransformStreamDefaultController) => {
           streamController = controller
@@ -394,6 +427,7 @@ export class CancelableAbility {
             if (!controllers.length) { aborter.streamControllers = undefined }
           }
           this.cleanTaskAborter(aborter, taskId)
+          taskIsOver()
         }
         const onTransform = (chunk: any, controller: TransformStreamDefaultController) => {
           if (chunk && typeof chunk === 'object') {
@@ -407,10 +441,12 @@ export class CancelableAbility {
         result = result.pipeThrough(transformer)
       } else {
         this.cleanTaskAborter(aborter, taskId)
+        taskIsOver()
       }
       return result
     }).catch((err) => {
       this.cleanTaskAborter(aborter, taskId)
+      taskIsOver()
       throw err
     }).finally(() => {
       aborter._taskCount = (aborter._taskCount || 1) - 1
@@ -420,10 +456,9 @@ export class CancelableAbility {
           aborter.timeoutId = undefined
         }
       }
-      const ctx = (this as any).ctx
-      if (ctx?._linkCleanup) {
-        ctx._linkCleanup()
-        ctx._linkCleanup = undefined
+      // 流还在被读取时不能解除外部信号的链接，流的结束由 onCleanAborter 负责
+      if (!streamed) {
+        taskIsOver()
       }
     })
   }
