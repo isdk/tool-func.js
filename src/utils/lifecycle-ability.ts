@@ -315,9 +315,9 @@ interface CompileInputs {
 /**
  * Rebuilds the tool's `func` after `setup` changed the tool's `scope`.
  *
- * `scope` is a compile-time input: the scope's values are captured while the func is compiled —
- * whether it was given as a function-expression string or as a function value — so a scope that
- * arrives with `setup` would otherwise never be visible to the func.
+ * `scope` is a compile-time input: the scope's values are captured (in `'snapshot'` mode, the
+ * default) while the func is compiled — whether it was given as a function-expression string or as a
+ * function value — so a scope that arrives with `setup` would otherwise never be visible to the func.
  * Before the lifecycle ability, `setup` ran in the constructor before `initialize()` compiled the
  * func — this restores that ordering for every entry point (registration, lazy setup on first run,
  * and the async setup path alike). Replaying the declared func through `assign()` is what recompiles

@@ -103,9 +103,10 @@ console.log(message); // 输出: "你好, 张三!"
 - **`register()`** 会运行 `setup`（幂等的，每个注册生命周期仅运行一次，发生在实例被放入注册表之后）。
   它可以修改收到的 options 对象；它所触碰的键会通过同一条 `initialize` / `assign` 流水线被回放到实例上。
 - **`scope` 是编译期输入**：`func` 会以工具的 `scope` 为作用域编译（其中每个键都会成为函数体可读取的
-  自由变量，`this` 键则成为函数的 `this`），其值在编译时就被捕获。赋值 `scope`（构造函数中、通过
-  `this.scope`、或通过 options 对象）都会重新绑定 func，因此 `setup` 提供的 `scope` 会在 func 编译
-  **之前**生效，与 `setup` 仍运行在构造函数中时的行为完全一致。
+  自由变量，`this` 键则成为函数的 `this`）。这些值是在编译时被捕获，还是每次调用时从 scope 对象上读取，
+  由 [`scopeBind`](#执行作用域-scope-与-scopebind) 决定。赋值 `scope`（构造函数中、通过 `this.scope`、
+  或通过 options 对象）都会重新绑定 func，因此 `setup` 提供的 `scope` 会在 func 编译**之前**生效，
+  与 `setup` 仍运行在构造函数中时的行为完全一致。
 - **`dispose`** 是其准确逆操作：当工具被真正移除（引用计数归零，或使用了 `force`）时，它的清理逻辑会运行；
   返回的 Promise 会被追踪，拒绝异常会被记录而非抛出。
 - **同步只发起，异步才等待**：`unregister()` 与 `Tools.clear()` 是同步入口，因此只能**发起** teardown；
@@ -814,7 +815,7 @@ console.log(await ToolFunc.runWithPos('addNumbers', 5, 3)); // 使用 runWithPos
 - **裸表达式会被拒绝** —— 像 `'a + b'` 这样的字符串会被求值为一个值而不是函数，因此会抛出清晰错误。请改用箭头形式。
 - **调用约定** —— 类似 `'(a, b) => ...'` 的字符串函数是位置参数风格，因此请将 `params` 声明为数组（`[{ name: 'a' }, { name: 'b' }]`）以便通过 `run`/`runSync` 使用具名参数，或直接用 `runWithPos`/`runWithPosSync` 调用。
 - **名字推导** —— 未配置 `name` 时，会从具名函数表达式推导名字（如 `'function add(a, b) {...}'` → `add`）。
-- **作用域** —— `scope` 选项提供 func 的自由变量：`new ToolFunc({ name: 't', scope: { secret: 42 }, func: '() => secret' })`。它对**函数值**同样适用（会从其自身源码编译），而空作用域或未声明作用域时函数值保持不变 —— 其词法闭包得以保留。完整约定（含 `setup` 可提供作用域等）见[执行作用域](#执行作用域-scope)。
+- **作用域** —— `scope` 选项提供 func 的自由变量：`new ToolFunc({ name: 't', scope: { secret: 42 }, func: '() => secret' })`。它对**函数值**同样适用（会从其自身源码编译），而空作用域或未声明作用域时函数值保持不变 —— 其词法闭包得以保留。完整约定（含 `scopeBind`、`setup` 可提供作用域等）见[执行作用域](#执行作用域-scope-与-scopebind)。
 
 > **⚠️ 安全提示:** 字符串函数通过 `new Function` 编译，即任意代码执行。请仅从受信任的来源（例如您自己持久化的数据）注册字符串。
 
@@ -830,7 +831,7 @@ ToolFunc.register(
 // 最终生成的工具将在其 params 中同时拥有 'id' 和 'apiKey'。
 ```
 
-### 执行作用域：`scope`
+### 执行作用域：`scope` 与 `scopeBind`
 
 `scope` 就是 func 的运行环境：一个**纯对象**，其键成为函数体可读取的自由变量。它正是 func 能以*字符串*形式传递的前提 —— 记录里带着源码，scope 提供源码预期看到的东西。
 
@@ -844,7 +845,22 @@ const charge = new ToolFunc({
 
 - **`scope` 保持为纯对象。** 只有它自身的可枚举字符串键会被绑定。运行时上下文请作为 `scope.ctx` 传入（函数体里写 `ctx.x`）：若把类实例直接作为 scope 交进来，其原型 getter、非枚举键与 Symbol 键都会落空。工具仍能运行，只是只有绑定上的那些键可用 —— 这种情况会提示一次（`[ToolFunc] …`）而不是默默发生，否则本地运行与导出后运行会不一致。
 - **`this` 键会成为 func 的 `this`** —— `scope: { this: app }`。除非 func 确实是面向 `this` 写的，否则更推荐 `scope.app`；`scope.this` 对于直接调用 `tool.func()`（而非通过 `run()`）的调用方依然生效。
-- **scope 的值在 func 编译时被捕获。** 之后再替换 scope 里的值对它没有影响；赋值一个新的 scope —— `tool.scope = { … }` —— 会重新绑定，就像向构造函数传入新 scope 一样。
+- **`scopeBind: 'snapshot'`（默认）** 在 func *编译时*绑定 scope 的值。之后再替换 scope 里的值对它没有影响；赋值一个新的 scope —— `tool.scope = { … }` —— 会重新绑定。
+- **`scopeBind: 'live'`** 以 scope *对象*为作域编译 func，并在每次调用时解析名字，因此就地更新立即生效，无需重新编译：
+
+  ```typescript
+  const tool = new ToolFunc({
+    name: 'report',
+    scope: { ctx },
+    scopeBind: 'live',
+    func: '() => ctx.rows.length'
+  });
+
+  tool.scope.ctx = anotherCtx;   // 下一次调用即生效
+  ```
+
+  只有 scope 自身的键会遮蔽自由变量，所以 scope 未声明的全局量（`Math`、`fetch` …）仍如往常一样解析。
+- **`scopeBind` 会进入导出记录**，而 `scope` 不会（它持有运行时引用）：导出的 func 字符串在哪里加载，`scopeBind` 就决定它在那里如何被编译。默认值不会进入记录。
 - **函数值与声明了 scope 不会悄悄混用。** 无作用域（或空作用域）时，函数值原样保留，词法闭包存活。一旦声明了非空 scope，func 就会以其自身*源码*编译 —— 那也正是导出的内容 —— 因此它读取的一切都必须来自 scope 或参数：对声明它的模块的闭包已不存在。假定根本无法编译的源码（方法简写、类方法、native 代码）会原样保留并被提示，只是其 scope 键不会被绑定。
 
 ---

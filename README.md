@@ -105,10 +105,12 @@ lifecycle:
   is placed in the registry). It can mutate the options object it receives; the keys it touches are
   replayed back onto the instance through the same `initialize`/`assign` pipeline.
 - **`scope` is a compile-time input**: the func is compiled against the tool's `scope` (its keys
-  become the names the body reads, a `this` key becomes the function's `this`), and its values are
-  captured while it compiles. Assigning a `scope` — in the constructor, through `this.scope`, or
-  through the options object — rebinds the func, so a `scope` that `setup` provides is in force
-  *before* the func is compiled, exactly as it was when `setup` still ran in the constructor.
+  become the names the body reads, a `this` key becomes the function's `this`). Whether the scope's
+  values are captured while it compiles or read off the scope object on every call is what
+  [`scopeBind`](#execution-scope-scope-and-scopebind) decides. Assigning a `scope` — in the
+  constructor, through `this.scope`, or through the options object — rebinds the func, so a `scope`
+  that `setup` provides is in force *before* the func is compiled, exactly as it was when `setup`
+  still ran in the constructor.
 - **`dispose`** is the exact inverse — its teardown runs when the tool is physically removed (refCount
   hits zero, or `force` is used); its returned promise is tracked and any rejection is logged.
 - **Sync initiates, async awaits**: `unregister()` and `Tools.clear()` are synchronous entry points, so
@@ -831,7 +833,7 @@ A `func` can be provided as a string and is compiled at construction/registratio
 - **Bare expressions are rejected** — a string like `'a + b'` evaluates to a value instead of a function, so it throws a clear error. Use an arrow form instead.
 - **Calling convention** — a string func like `'(a, b) => ...'` is positional, so declare `params` as an array (`[{ name: 'a' }, { name: 'b' }]`) to use `run`/`runSync` with named params, or call it with `runWithPos`/`runWithPosSync`.
 - **Name derivation** — when no `name` is configured, the name is derived from a named function expression (e.g. `'function add(a, b) {...}'` → `add`).
-- **Scope** — the `scope` option provides the free variables of the func: `new ToolFunc({ name: 't', scope: { secret: 42 }, func: '() => secret' })`. It also applies to a *function* value (compiled from its own source), while an empty or absent scope leaves a function value untouched — its lexical closure survives. See [Execution Scope](#execution-scope-scope) for the whole contract, including what a `setup` hook may provide.
+- **Scope** — the `scope` option provides the free variables of the func: `new ToolFunc({ name: 't', scope: { secret: 42 }, func: '() => secret' })`. It also applies to a *function* value (compiled from its own source), while an empty or absent scope leaves a function value untouched — its lexical closure survives. See [Execution Scope](#execution-scope-scope-and-scopebind) for the whole contract, including `scopeBind` and what a `setup` hook may provide.
 
 > **⚠️ Security note:** string funcs are compiled with `new Function`, i.e. arbitrary code execution. Only register strings from trusted sources (e.g. your own persisted data).
 
@@ -847,7 +849,7 @@ ToolFunc.register(
 // The resulting tool will have BOTH 'id' and 'apiKey' in its params.
 ```
 
-### Execution Scope: `scope`
+### Execution Scope: `scope` and `scopeBind`
 
 `scope` is the environment of the func: a **plain object** whose keys become the free variables its body reads. It is what makes a func travel as a *string* — the record carries the source, the scope supplies what that source expects to find.
 
@@ -861,7 +863,22 @@ const charge = new ToolFunc({
 
 - **Keep `scope` a plain object.** Only its own enumerable string keys bind. Pass the runtime context as `scope.ctx` (and write `ctx.x` in the body): handing a class instance in as the scope itself drops its prototype getters, its non-enumerable keys and its Symbol keys. The tool still runs, but only with the keys that did bind — reported once (`[ToolFunc] …`) rather than silently, because the local run and the exported one would otherwise disagree.
 - **A `this` key becomes the func's `this`** — `scope: { this: app }`. Prefer `scope.app` unless the func is genuinely written against `this`; `scope.this` keeps working for a caller that reaches `tool.func()` directly instead of through `run()`.
-- **The scope's values are captured while the func is compiled.** Replacing a value in the scope afterwards changes nothing for that func; assigning a new scope — `tool.scope = { … }` — rebinds it, the way passing a new scope to the constructor does.
+- **`scopeBind: 'snapshot'` (the default)** binds the scope's values *while the func is compiled*. Replacing a value in the scope afterwards changes nothing for that func; assigning a new scope — `tool.scope = { … }` — rebinds it.
+- **`scopeBind: 'live'`** compiles the func against the scope *object* and resolves the names on every call, so updating it in place takes effect at once, with no recompile:
+
+  ```typescript
+  const tool = new ToolFunc({
+    name: 'report',
+    scope: { ctx },
+    scopeBind: 'live',
+    func: '() => ctx.rows.length'
+  });
+
+  tool.scope.ctx = anotherCtx;   // picked up by the next call
+  ```
+
+  Only the scope's own keys shadow a free variable, so the globals the scope does not declare (`Math`, `fetch`, …) resolve as they do anywhere else.
+- **`scopeBind` is part of the exported record**, unlike `scope` (which never is — it holds runtime references): wherever the exported func string is loaded, `scopeBind` says how it has to be compiled. The default is left out of the record.
 - **A function value and a declared scope do not mix silently.** With no scope, or an empty one, a function value is kept exactly as it is and its lexical closure survives. As soon as a non-empty scope is declared, the func is compiled from its own *source* — which is also what gets exported — so everything it reads must come from the scope or from its parameters: a closure over the module that declared it is gone. A source that cannot be compiled at all (a method shorthand, a class method, native code) is kept as it is and reported, with only its scope keys left unbound.
 
 ---
