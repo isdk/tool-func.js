@@ -69,6 +69,19 @@ ToolFunc.with({ traceId: 'TRACE-987' }).run('parentAction');
 // 控制台将输出: 当前 Trace: TRACE-987
 ```
 > **注意**：如需访问 `this.ctx` 或调用其他工具，**必须使用 `function` 关键字**定义 `func`，严禁使用箭头函数 `() =>`（会导致 `this` 绑定丢失）。如需阻断上下文传播，使用 `ToolFunc.run('name', params, { inheritContext: false })`。
+### 3.1 编译期作用域 (`scope` 与 `scopeBind`)
+`scope` 是 func 的**自由变量**来源（编译期输入，与运行时的 `this.ctx` 不同），也是 func 能以字符串形式导出/跨端执行的前提：记录里带源码，scope 提供源码里期望看到的名字。
+- `scope` 必须是 **plain object**；运行时的 ctx、client 等对象请作为一个键传入（`scope.ctx = ctx`），不要把实例直接当 scope —— 只有自身的可枚举字符串键会被绑定，原型上的东西 func 看不到。
+- 空 scope 或未声明 scope 时，函数值**原样保留**（词法闭包存活）；一旦声明了非空 scope，func 会按其**自身源码**重新编译，闭包不存活 —— 自由变量必须在 scope 里给全。
+- `scope.this` 会成为 func 的 `this`（`tool.func()` 直接调用也生效）；`this` 只在 `run()` 路径下有意义的写法请优先用 `scope.ctx`。
+- `scopeBind: 'snapshot'`（默认）：编译时捕获 scope 的值，之后改 scope 里的值对它无效，需要 `tool.scope = { ... }` 重新绑定。`scopeBind: 'live'`：以 scope **对象**为作用域，每次调用时解析名字，就地更新立即生效；`scopeBind` 会随 func 一起导出，`scope` 永不导出。
+```typescript
+new ToolFunc({
+  name: 'report',
+  scope: { ctx, rate: 2 },        // plain object; ctx 只是一个键
+  func: '(amount) => ctx.total() + amount * rate'
+});
+```
 ### 4. 并发安全与影子实例
 理解框架的并发模型对于编写无状态工具至关重要：
 - **实例是共享的**：`ToolFunc` 实例在应用生命周期内是长生命周期的单例定义，多个并发请求会共享同一个实例。

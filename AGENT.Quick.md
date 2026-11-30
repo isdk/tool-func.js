@@ -219,6 +219,7 @@ ToolFunc.get('localTool')     // undefined（隔离了）
 | 用 `Object.setPrototypeOf` 改原型 | 创建时就确定原型：`Object.assign(Object.create(proto), ctx)` |
 | 在影子实例上存持久状态 | 持久状态放 Root 实例，通过 `this._origin` 访问 |
 | 跳过实例方法直接调静态方法 | 始终走 `this._prepareContext` 触发插件链 |
+| 把 `ctx`/client 实例直接当 `scope` 传 | `scope` 保持 plain object，运行时对象作为一个键：`scope: { ctx }` |
 
 ---
 
