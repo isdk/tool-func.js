@@ -315,13 +315,18 @@ interface CompileInputs {
 /**
  * Rebuilds the tool's `func` after `setup` changed the tool's `scope`.
  *
- * `scope` is a compile-time input: `_createFunction` captures the scope's values while it compiles
- * the func — whether it was given as a function-expression string or as a function value — so a
- * scope that arrives with `setup` would otherwise never be visible to the func. Before the
- * lifecycle ability, `setup` ran in the constructor before `initialize()` compiled the func — this
- * restores that ordering for every entry point (registration, lazy setup on first run, and the
- * async setup path alike). Replaying the declared func through `assign()` is what recompiles it
- * against the new scope.
+ * `scope` is a compile-time input: the scope's values are captured while the func is compiled —
+ * whether it was given as a function-expression string or as a function value — so a scope that
+ * arrives with `setup` would otherwise never be visible to the func.
+ * Before the lifecycle ability, `setup` ran in the constructor before `initialize()` compiled the
+ * func — this restores that ordering for every entry point (registration, lazy setup on first run,
+ * and the async setup path alike). Replaying the declared func through `assign()` is what recompiles
+ * it against the new scope.
+ *
+ * A `scope` `setup` writes directly (`this.scope = scope`) is already handled at the moment it is
+ * written: the `scope` setter rebuilds the func from the source it was compiled from (see
+ * `recompileForScope` in tool-func). What is left for here is the options path, whose scope reaches
+ * the instance only when the touched keys are replayed.
  *
  * A `func` that `setup` replaced directly (`this.func = fn`) is left alone — the same "direct
  * writes win" rule the touched-options replay follows — as is one the replay has just compiled

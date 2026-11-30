@@ -1,6 +1,5 @@
 import { defaultsDeep } from 'lodash-es';
 import { AdvancePropertyManager } from 'property-manager';
-import { _createFunction } from 'util-ex';
 import { NotFoundError, throwError } from '@isdk/common-error';
 import { IntSet } from '@isdk/util';
 import { AsyncFeatureBits } from './utils/async-features';
@@ -139,8 +138,8 @@ export type TFunc = (this:ToolFunc, ...params:any[]) => any
  *
  * The string must be a **function expression** (e.g. `'(a, b) => a + b'`,
  * `'function(a, b) { return a + b }'`, or `'function named(a) { return a }'`).
- * It is compiled at construction/registration time via `_createFunction`,
- * which wraps the string as `Function(scopeKeys, 'return ' + expr)`.
+ * It is compiled at construction/registration time against the declared
+ * {@link BaseFuncItem.scope}, which captures the scope's values while it compiles.
  * Bare expressions (e.g. `'a + b'`) evaluate to a value instead of a function
  * and are rejected with a clear error.
  *
@@ -176,16 +175,22 @@ export interface BaseFuncItem {
    */
   result?: string|Record<string, any>;
   /**
-   * The execution scope or context (`this`) for the function.
+   * The execution scope or context for the function: a **plain object** whose keys become the free
+   * variables of the func. Pass the runtime context *under a key* of it — `scope.ctx`, typically —
+   * rather than as the scope itself: only the scope's own enumerable string keys can bind, so a
+   * class instance as the scope loses its prototype getters, its non-enumerable keys and its
+   * Symbol keys (reported once, but the tool then runs locally and not after it is exported).
    *
-   * Its keys become closure variables of the func, and a `this` key becomes the func's `this`.
-   * Because those bindings are captured while compiling, the scope is read at compile time:
+   * The bindings are read while the func is compiled, so:
    *
-   * - a string {@link FuncItem.func} is always compiled against it;
-   * - a *function* value is compiled from its own source when a non-empty scope is declared — a
-   *   source that is not a function expression (method shorthand, a class method, native code) is
-   *   used as-is instead, since it has no standalone source to compile;
-   * - an empty or absent scope leaves a function value untouched, so its lexical closure survives.
+   * - an empty or absent scope leaves a function value exactly as it is, so its lexical closure
+   *   survives;
+   * - a non-empty scope compiles the func from its own source, so everything it reads must come from
+   *   the scope or from its parameters — a closure over the declaring module does not survive it, and
+   *   the func must not depend on one; that source is also what gets exported to run elsewhere.
+   *
+   * Replacing the scope (`tool.scope = { … }`) rebinds the func the way a new scope passed to the
+   * constructor does; values *inside* a scope object are not re-read, because they were captured.
    *
    * A {@link BaseFuncItem.setup} hook may provide the scope too: it is applied *before* the func is
    * compiled (see the lifecycle ability).
@@ -1001,7 +1006,22 @@ export class ToolFunc extends AdvancePropertyManager {
       // First-arg priority is preserved: func is only filled if not already present.
       defaultsDeep(result, { func: options });
     } else if (options && typeof options === 'object' && options !== name && options !== result) {
-      defaultsDeep(result, options);
+      if (Object.prototype.hasOwnProperty.call(options, 'scope')) {
+        // `defaultsDeep` merges plain objects *in place*, which would write this argument's scope
+        // keys into the scope object the first argument already holds — a live runtime object the
+        // caller keeps using (and may have handed to other tools). Merge the two scopes into a fresh
+        // object instead, the first argument winning exactly like every other key.
+        const otherScope = (options as any).scope
+        const ownScope = (result as any).scope
+        const rest: any = { ...options }
+        delete rest.scope
+        defaultsDeep(result, rest)
+        ;(result as any).scope = ownScope !== undefined && otherScope !== undefined
+          ? { ...otherScope, ...ownScope }
+          : ownScope !== undefined ? ownScope : otherScope
+      } else {
+        defaultsDeep(result, options);
+      }
     }
 
     if (!result.name) {
@@ -1969,7 +1989,61 @@ export class ToolFunc extends AdvancePropertyManager {
 }
 
 /**
- * Whether the tool declares a `scope` with at least one bindable key.
+ * Marks a func this module compiled with the inputs it was compiled from: its *source* and the
+ * scope object. It is what lets an exported func, a copied tool, or a changed `scope` be rebuilt
+ * from source — a func the scope bound `this` into is a bound function and has no source of its own
+ * to read back (`toString()` is native code).
+ * @internal
+ */
+export const FuncCompiledSymbol = Symbol.for('tool-func.compiled')
+
+/** @internal */
+interface CompiledFuncMark {
+  source: string
+  scope: any
+}
+
+const SCOPE_BACKING = Symbol.for('tool-func.scope')
+
+const IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/
+// Words the spec does not allow as a parameter name in the code we generate — they would fail the
+// compilation the same way, but with a parser's message instead of ours.
+const RESERVED_KEYS = new Set(['implements', 'interface', 'let', 'package', 'private', 'protected', 'public', 'static', 'yield', 'enum', 'await'])
+const FUNCTION_HEAD_RE = /^\s*(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)/
+
+/** @internal */
+interface CompiledFunc {
+  func?: Function
+  /** The syntax error the source or the scope keys raised. */
+  message?: string
+  /** The source compiled to a value instead of a function (e.g. a bare `'a + b'`). */
+  evaluatedTo?: string
+  /** Nothing was wrong with the source; the scope simply cannot bind it. Already reported. */
+  skipped?: boolean
+}
+
+const reportedScopeIssues = new Set<string>()
+
+/**
+ * Reports a scope/func mismatch once per distinct message.
+ *
+ * Neither case can be detected at compile time as a failure — the tool still runs, only some of
+ * what the scope declares never reaches the func — so silence is the one thing that must not
+ * happen: the local run works while the same tool, exported as a string and run elsewhere, does
+ * not.
+ */
+function reportScopeOnce(message: string) {
+  if (reportedScopeIssues.has(message)) return
+  reportedScopeIssues.add(message)
+  console.warn(`[ToolFunc] ${message}`)
+}
+
+function toolLabel(name: any) {
+  return `"${name || 'unnamed'}"`
+}
+
+/**
+ * Whether the tool declares a `scope` with at least one key.
  *
  * An empty (or absent) scope binds nothing, so a function value is then left exactly as it is
  * instead of being needlessly recompiled from its source — which would drop its lexical closure.
@@ -1979,24 +2053,157 @@ function hasScopeKeys(scope: any): boolean {
 }
 
 /**
- * Compiles a function's own source against the declared `scope`, so the scope's keys become closure
- * variables of the result (and a `this` key becomes its `this`). `_createFunction` can only bind a
- * scope while it compiles source text, hence the round-trip through `toString()`.
+ * Reports what a declared scope cannot bind.
  *
- * Returns `undefined` when the source is not a compilable function expression — a method-shorthand
- * function (`foo() {}`), a class method, native code, or a scope whose keys are not valid parameter
- * names. The caller then keeps the original function: rejecting it would break the
- * closure-preserving default for perfectly usable tools, while keeping it leaves the tool runnable
+ * `scope` is meant to stay a plain object holding the free variables of the func — the runtime
+ * context belongs under a key of it (`scope.ctx`), not as the scope itself, because the bindings
+ * are read from the object's own enumerable string keys.
+ */
+function reportScopeShape(scope: any, name: any) {
+  const label = toolLabel(name)
+  const proto = Object.getPrototypeOf(scope)
+  if (scope && proto !== Object.prototype && proto !== null) {
+    reportScopeOnce(
+      `the scope of ${label} is not a plain object — keep it plain and pass the runtime context under a key (e.g. scope.ctx): only its own enumerable string keys bind, the rest are reached through the prototype and are not visible to the func`
+    )
+  }
+  const hidden = Object.getOwnPropertyNames(scope).filter(k => !Object.prototype.propertyIsEnumerable.call(scope, k))
+    .concat(Object.getOwnPropertySymbols(scope).map(String))
+  if (hidden.length) {
+    reportScopeOnce(
+      `the scope of ${label} hides [${hidden.join(', ')}] from the func — non-enumerable and Symbol keys are not bound`
+    )
+  }
+}
+
+/**
+ * The source a func was (or can be) compiled from.
+ *
+ * A func this module compiled carries its own source; a plain function falls back to its own text,
+ * which a bound or native function does not have.
+ */
+function funcSourceOf(value: Function | string): string | undefined {
+  if (typeof value === 'string') return value
+  const mark = (value as any)[FuncCompiledSymbol] as CompiledFuncMark | undefined
+  if (mark && typeof mark.source === 'string') return mark.source
+  const source = value.toString()
+  return source.includes('[native code]') ? undefined : source
+}
+
+/** `bound bound foo` unwinds to `foo` — `scope.this` nests binds when a func is rebuilt. */
+function baseFuncName(fn: Function): string {
+  let name = fn.name
+  while (name.startsWith('bound ')) name = name.slice(6)
+  return name
+}
+
+/**
+ * Moves what the declared func carried onto what it was compiled into: its `FuncMetaSymbol`
+ * metadata and its own properties. Recompiling from source has no other way to keep them.
+ */
+function copyFuncProps(target: Function, origin?: Function) {
+  if (!origin) return
+  const meta = (origin as any)[FuncMetaSymbol]
+  if (meta !== undefined) (target as any)[FuncMetaSymbol] = meta
+  for (const key of Object.keys(origin)) {
+    if (key === 'length' || key === 'name' || key === 'prototype') continue
+    try {
+      (target as any)[key] = (origin as any)[key]
+    } catch {
+      // a read-only or accessor-only own property of the original func — nothing to move
+    }
+  }
+}
+
+/**
+ * Compiles a func's source against the declared `scope`, so the scope's keys become the free
+ * variables of the result and a `this` key becomes its `this`. The scope's values are parameters of
+ * the compilation — that is the only moment they can be captured.
+ *
+ * Returns no `func` when the source is not a compilable function expression, or when the scope's
+ * keys cannot name a parameter; the caller then keeps the func it was given, which stays runnable
  * with only the unbindable scope keys absent.
  */
-function tryCompileFunc(fn: Function, dest: ToolFunc): Function|undefined {
+function compileFunc(source: string, scope: any, name?: string, origin?: Function): CompiledFunc {
+  let compiled: any
+  let thisArg: any
   try {
-    const compiled = _createFunction(fn.toString(), dest.scope)
-    return typeof compiled === 'function' ? compiled : undefined
-  } catch {
-    // The source (or the scope's keys) cannot be compiled — see above.
-    return undefined
+    const keys = scope && typeof scope === 'object' ? Object.keys(scope) : []
+    const unusable = keys.filter(k => k !== 'this' && (!IDENTIFIER_RE.test(k) || RESERVED_KEYS.has(k)))
+    if (unusable.length) {
+      reportScopeOnce(
+        `the scope of ${toolLabel(name)} has keys [${unusable.join(', ')}] that are not valid identifiers — the func is kept exactly as it is and the scope is not bound`
+      )
+      return { skipped: true }
+    }
+    const params: string[] = []
+    const values: any[] = []
+    for (const key of keys) {
+      if (key === 'this') {
+        thisArg = scope[key]
+        continue
+      }
+      params.push(key)
+      values.push(scope[key])
+    }
+    // `Function` takes the parameter list either as separate arguments or as one comma-separated
+    // string; the scope's keys are already a list of names. Compiling a func's own source against the
+    // scope is the whole point of `scope`; see the security note on TFuncString.
+    // eslint-disable-next-line no-new-func, unicorn/new-for-builtins
+    compiled = (Function(params.join(', '), `return ${source}`) as any).apply(thisArg, values)
+  } catch (e) {
+    return { message: (e as Error).message }
   }
+
+  if (typeof compiled !== 'function') return { evaluatedTo: typeof compiled }
+
+  // `scope.this` is applied by binding, so that `tool.func()` keeps working for a caller that
+  // reaches the func directly instead of through `run()`. A bound function reports
+  // `bound <name>` and hides its source, both of which the mark and the name below undo.
+  const func: any = thisArg ? compiled.bind(thisArg) : compiled
+  const declared = (origin && baseFuncName(origin)) || FUNCTION_HEAD_RE.exec(source)?.[1]
+  if (declared && func.name !== declared) {
+    try {
+      Object.defineProperty(func, 'name', { value: declared, configurable: true })
+    } catch {
+      // an exotic function without a configurable name — the name is cosmetic
+    }
+  }
+  copyFuncProps(func, origin)
+  func[FuncCompiledSymbol] = { source, scope } satisfies CompiledFuncMark
+  return { func }
+}
+
+/**
+ * Rebuilds the func after the `scope` was written directly.
+ *
+ * `scope` is read while the func is compiled, so an instance whose scope is replaced would otherwise
+ * keep running against the values — or the absence of values — it was first compiled with, while a
+ * tool registered from the same declaration binds the new ones. The rebuild goes through the
+ * recorded source; a func that was never compiled is only compiled when a scope shows up later,
+ * which is a different contract and drops its lexical closure.
+ */
+function recompileForScope(inst: any) {
+  const current: any = inst.func
+  if (typeof current !== 'function') return
+
+  const mark = current[FuncCompiledSymbol] as CompiledFuncMark | undefined
+  if (mark) {
+    if (mark.scope === inst.scope) return
+    const rebuilt = compileFunc(mark.source, inst.scope, inst.name, current)
+    if (rebuilt.func) inst.func = rebuilt.func
+    return
+  }
+
+  if (!hasScopeKeys(inst.scope)) return
+  const source = funcSourceOf(current)
+  if (!source) {
+    reportScopeOnce(`the func of ${toolLabel(inst.name)} has no compilable source (a native, bound or method-shorthand function?) — the scope is not bound and the func cannot be exported as a string`)
+    return
+  }
+  reportScopeOnce(`the func of ${toolLabel(inst.name)} is compiled against a scope assigned after it was created — its lexical closure is dropped`)
+  const compiled = compileFunc(source, inst.scope, inst.name, current)
+  if (compiled.func) inst.func = compiled.func
 }
 
 /**
@@ -2013,40 +2220,71 @@ export const ToolFuncSchema = {
    * `func` hook compiles a function-expression string against `dest.scope`, so the scope must
    * reach the instance first. Kept out of the exported data (`exported: false`) like `depends`:
    * it holds runtime references, not serializable metadata.
+   *
+   * It is an accessor so that writing `tool.scope = ...` rebinds the func the way passing a new
+   * scope to the constructor does, instead of leaving the func on the old bindings.
    */
-  scope: {type: 'object', exported: false},
+  scope: {
+    type: 'object',
+    exported: false,
+    get(this: any) {
+      return this[SCOPE_BACKING]
+    },
+    set(this: any, value: any) {
+      if (this[SCOPE_BACKING] === value) return
+      this[SCOPE_BACKING] = value
+      recompileForScope(this)
+    }
+  },
   func: {
     type: 'function',
     assign(value: Function|string, dest:ToolFunc, src?:ToolFunc, name?: string, options?: any) {
       let result = value;
       const valueType = typeof value;
       const isExported = options.isExported
+      const label = toolLabel(dest.name)
       if (isExported) {
-        result = valueType === 'function' ? value.toString() : value;
+        // The exported string is the record that travels to wherever the tool is going to run. A
+        // func the scope bound `this` into has no source of its own to read back, so export what
+        // it was compiled from.
+        result = valueType === 'function' ? (funcSourceOf(value as Function) ?? (value as Function).toString()) : value;
       } else if (valueType === 'string') {
         // A string func is always compiled (into the declared `scope`).
-        try {
-          result = _createFunction(value as string, dest.scope)
-        } catch (e) {
-          throwError(`failed to create the func of "${dest.name || 'unnamed'}" from the string: ${(e as Error).message}`)
-        }
-        if (typeof result !== 'function') {
+        if (hasScopeKeys(dest.scope)) reportScopeShape(dest.scope, dest.name)
+        const compiled = compileFunc(value as string, dest.scope, dest.name)
+        if (compiled.evaluatedTo) {
           // Only function expressions are supported (e.g. '(a, b) => a + b').
           // Bare expressions like 'a + b' evaluate to a value instead.
-          throwError(`the func string of "${dest.name || 'unnamed'}" must be a function expression (e.g. "(a, b) => a + b"), but it evaluates to ${typeof result}`)
+          throwError(`the func string of ${label} must be a function expression (e.g. "(a, b) => a + b"), but it evaluates to ${compiled.evaluatedTo}`)
         }
+        if (!compiled.func) {
+          throwError(`failed to create the func of ${label} from the string: ${compiled.message}`)
+        }
+        result = compiled.func
       } else if (valueType === 'function' && hasScopeKeys(dest.scope)) {
-        // A function value is assigned directly — that preserves its closure and supports
-        // method-shorthand / arrow / function-expression syntax as-is, instead of recompiling via
-        // toString() (which breaks shorthand and discards the lexical closure). The one thing a
-        // direct assignment cannot do is bind `scope`, because the scope keys are closure
-        // variables that only exist while the source text is compiled. So a *declared, non-empty*
-        // `scope` is honoured by compiling the function's source against it, as it always was; a
-        // source that is not a compilable function expression (method shorthand, native code, a
-        // class method...) is left as-is rather than rejected — its scope keys are simply not
-        // bindable.
-        const compiled = tryCompileFunc(value as unknown as Function, dest)
-        if (compiled) { result = compiled }
+        // A function value with no scope to bind is assigned as it is — its closure survives and any
+        // declaration style works. A *declared, non-empty* `scope` is the other contract: the func
+        // must carry everything it needs in its own source, because that source is what the scope is
+        // compiled against and what gets exported for the tool to run elsewhere. Its lexical closure
+        // does not survive that, and a source that cannot be compiled (a method shorthand, a class
+        // method, native code) is kept as it is rather than rejected — reported, never silent.
+        reportScopeShape(dest.scope, dest.name)
+        const source = funcSourceOf(value as Function)
+        if (!source) {
+          reportScopeOnce(`the func of ${label} has no compilable source (a native, bound or method-shorthand function?) — the scope is not bound and the func cannot be exported as a string`)
+        } else {
+          const mark = (value as any)[FuncCompiledSymbol] as CompiledFuncMark | undefined
+          if (mark && mark.source === source && mark.scope === dest.scope) {
+            // already compiled from exactly these inputs — no second compile, no new identity
+          } else {
+            const compiled = compileFunc(source, dest.scope, dest.name, value as Function)
+            if (compiled.func) {
+              result = compiled.func
+            } else if (!compiled.skipped) {
+              reportScopeOnce(`the func of ${label} has no compilable source (${compiled.evaluatedTo ? `it evaluates to ${compiled.evaluatedTo}` : compiled.message}) — the scope is not bound and the func cannot be exported as a string`)
+            }
+          }
+        }
       }
       return result;
     },

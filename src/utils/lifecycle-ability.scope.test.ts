@@ -14,8 +14,8 @@ function makeTools() {
 }
 
 /**
- * `scope` is a *compile-time* input of a string `func`: `_createFunction` captures the scope's
- * values while compiling the function-expression string. `setup` therefore has to be able to
+ * `scope` is a *compile-time* input of a string `func`: its values are captured while the
+ * function-expression string is compiled. `setup` therefore has to be able to
  * provide or replace the scope *before* the func is compiled — which is what it did when it ran
  * in the constructor. These tests pin that ordering down for every entry point.
  */
